@@ -1,0 +1,348 @@
+name: VibeRaven migration review
+
+# Read the workflow from the trusted base; never check out or execute PR code.
+on:
+  pull_request_target:
+    types: [opened, synchronize, reopened]
+
+permissions: {}
+concurrency:
+  group: viberaven-migrations-${{ github.event.number }}-${{ github.event.pull_request.head.sha }}
+  cancel-in-progress: false
+
+jobs:
+  scan:
+    name: Inspect migration SQL
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      delivery: ${{ steps.delivery.outputs.delivery }}
+      comment_id: ${{ steps.delivery.outputs.comment_id }}
+      result: ${{ steps.scan.outputs.result || steps.source.outputs.result }}
+    steps:
+      - name: Look up the head SHA
+        id: delivery
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const env = process.env;
+          const emit = (key, value) => fs.appendFileSync(env.GITHUB_OUTPUT, key + '=' + value + '\n');
+          async function lookup() {
+            const { number, pull_request } = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+            const head = pull_request.head.sha;
+            if (!Number.isSafeInteger(number) || number < 1 || !/^[0-9a-f]{40}$/.test(head)) throw Error('event');
+            const marker = '<!-- viberaven-migrations:v1:' + head + ' -->\n';
+            const endpoint = env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY + '/issues/' + number + '/comments';
+            for (let page = 1; page <= 100; page++) {
+              const response = await fetch(endpoint + '?per_page=100&page=' + page, {
+                headers: { Authorization: 'Bearer ' + env.GH_TOKEN, Accept: 'application/vnd.github+json' },
+                signal: AbortSignal.timeout(8000)
+              });
+              if (!response.ok) throw Error('comment lookup');
+              const comments = await response.json();
+              if (!Array.isArray(comments)) throw Error('comment list');
+              const prior = comments.find(comment => comment.user?.login === 'github-actions[bot]' &&
+                comment.user?.type === 'Bot' && comment.body?.startsWith(marker));
+              if (prior) {
+                if (!prior.body.startsWith(marker + '<!-- verdict:incomplete -->\n')) return 'duplicate';
+                if (!Number.isSafeInteger(prior.id) || prior.id < 1) throw Error('comment ID');
+                emit('comment_id', prior.id);
+                return 'new';
+              }
+              if (comments.length < 100) return 'new';
+            }
+            throw Error('pagination limit');
+          }
+          lookup().then(value => {
+            emit('delivery', value);
+            if (value === 'duplicate') console.log('This PR head already has a terminal migration result.');
+          }).catch(() => emit('delivery', 'unavailable'));
+          NODE
+
+      - name: Filter PR paths and stage SQL data
+        id: source
+        if: steps.delivery.outputs.delivery == 'new'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const os = require('node:os');
+          const { spawnSync } = require('node:child_process');
+          const env = process.env;
+          const emit = (key, value) => fs.appendFileSync(env.GITHUB_OUTPUT, key + '=' + value + '\n');
+          const stop = (verdict, reason) => emit('result', JSON.stringify({ verdict, reason }));
+          const decoder = new TextDecoder('utf-8', { fatal: true });
+          const readText = buffer => decoder.decode(buffer);
+          const sqlPath = /(?:^|\/)supabase\/(?:(?:migrations|schemas)\/.+\.sql|schema\.sql)$/iu;
+          const relevant = /(?:^|[\/._-])(?:migrations?|rls|polic(?:y|ies)|row[-_]level[-_]security|payments?|billing|checkout|stripe|paddle|polar|lemonsqueezy|paypal)(?=$|[\/._-])/iu;
+          const gitEnv = { ...env, GIT_CONFIG_NOSYSTEM: '1', GIT_CONFIG_GLOBAL: process.platform === 'win32' ? 'NUL' : os.devNull, GIT_TERMINAL_PROMPT: '0' };
+          delete gitEnv.GH_TOKEN;
+          function git(cwd, args, { auth = false, limit = 16 * 1024 * 1024 } = {}) {
+            const config = auth ? {
+              GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'http.extraHeader',
+              GIT_CONFIG_VALUE_0: 'AUTHORIZATION: basic ' + Buffer.from('x-access-token:' + env.GH_TOKEN).toString('base64')
+            } : {};
+            const run = spawnSync('git', args, {
+              cwd, env: { ...gitEnv, ...config }, timeout: 65000, killSignal: 'SIGKILL', maxBuffer: limit
+            });
+            if (run.error || run.status !== 0) throw Error('git failed');
+            return run.stdout;
+          }
+          function stage() {
+            const { number, pull_request } = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+            const head = pull_request.head.sha;
+            const base = pull_request.base.sha;
+            if (!Number.isSafeInteger(number) || number < 1 || ![head, base].every(sha => /^[0-9a-f]{40}$/.test(sha))) {
+              return stop('incomplete', 'event');
+            }
+            const temp = fs.mkdtempSync(path.join(env.RUNNER_TEMP, 'vr-migrations-'));
+            const objects = path.join(temp, 'objects');
+            const source = path.join(temp, 'source');
+            fs.mkdirSync(objects);
+            fs.mkdirSync(source);
+            git(objects, ['init', '--bare', '--quiet', '--template=']);
+            const remote = env.GITHUB_SERVER_URL + '/' + env.GITHUB_REPOSITORY + '.git';
+            git(objects, ['-c', 'http.followRedirects=false', 'fetch', '--quiet', '--no-tags', '--no-recurse-submodules',
+              remote, base + ':refs/pilot/base', 'refs/pull/' + number + '/head:refs/pilot/head'], { auth: true });
+            const resolve = ref => readText(git(objects, ['rev-parse', ref])).trim();
+            if (resolve('refs/pilot/head') !== head) return stop('incomplete', 'head-moved');
+            if (resolve('refs/pilot/base') !== base) return stop('incomplete', 'git-input');
+            const diff = readText(git(objects, ['diff', '--name-only', '--no-renames', '-z', base + '...' + head])).split('\0');
+            if (!diff.some(file => sqlPath.test(file) || relevant.test(file.replace(/([a-z\d])([A-Z])/g, '$1-$2')))) {
+              return stop('skip', 'no-relevant-paths');
+            }
+            const tree = readText(git(objects, ['merge-tree', '--write-tree', base, head])).trim();
+            if (!/^[0-9a-f]{40}$/.test(tree)) return stop('incomplete', 'git-input');
+            const entries = readText(git(objects, ['ls-tree', '-r', '-z', tree])).split('\0').filter(Boolean);
+            let bytes = 0;
+            let count = 0;
+            for (const entry of entries) {
+              const tab = entry.indexOf('\t');
+              const file = entry.slice(tab + 1);
+              if (!sqlPath.test(file)) continue;
+              const [mode, type, oid] = entry.slice(0, tab).split(' ');
+              if (!['100644', '100755'].includes(mode) || type !== 'blob' || !/^[0-9a-f]{40}$/.test(oid) ||
+                  file.split('/').some(part => !part || /^[.]+$/.test(part) || part.startsWith('.') || /[\\:\x00-\x1f]/.test(part))) {
+                return stop('incomplete', 'sql-input');
+              }
+              const size = Number(readText(git(objects, ['cat-file', '-s', oid])).trim());
+              if (!Number.isSafeInteger(size) || size > 1_000_000 || ++count > 800 || (bytes += size) > 16_000_000) {
+                return stop('incomplete', 'sql-input');
+              }
+              const sql = git(objects, ['cat-file', 'blob', oid]);
+              try {
+                if (readText(sql).includes('\0')) return stop('incomplete', 'sql-input');
+              } catch {
+                return stop('incomplete', 'sql-input');
+              }
+              const target = path.join(source, file);
+              fs.mkdirSync(path.dirname(target), { recursive: true });
+              fs.writeFileSync(target, sql);
+            }
+            if (!count) return stop('skip', 'no-supported-sql');
+            emit('source', source);
+          }
+          try { stage(); } catch { stop('incomplete', 'git-input'); }
+          NODE
+
+      - name: Set up Node 24
+        if: steps.source.outputs.source != ''
+        uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: '24'
+          package-manager-cache: false
+
+      - name: Scan SQL with pinned CLI
+        id: scan
+        if: steps.source.outputs.source != ''
+        shell: bash
+        env:
+          SQL_SOURCE: ${{ steps.source.outputs.source }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { spawnSync } = require('node:child_process');
+          const env = process.env;
+          const version = '1.18.1';
+          const tool = path.join(path.dirname(env.SQL_SOURCE), 'tool');
+          const result = { verdict: 'incomplete', reason: 'cli-install', install_ms: null, scan_ms: null };
+          const allowed = new Set(['data_api_grant_without_rls', 'rls_disabled']);
+          function scan() {
+            fs.mkdirSync(tool);
+            const options = {
+              cwd: tool,
+              env: { PATH: env.PATH, SystemRoot: env.SystemRoot, TMP: env.TMP, TEMP: env.TEMP,
+                CI: '1', npm_config_userconfig: path.join(tool, 'user.npmrc'),
+                npm_config_globalconfig: path.join(tool, 'global.npmrc'), npm_config_cache: env.npm_config_cache || path.join(tool, 'npm-cache'),
+                npm_config_fetch_retries: '0', npm_config_update_notifier: 'false' },
+              killSignal: 'SIGKILL', maxBuffer: 8 * 1024 * 1024
+            };
+            const npm = process.platform === 'win32'
+              ? [process.execPath, path.join(path.dirname(process.execPath), 'node_modules/npm/bin/npm-cli.js')]
+              : ['npm'];
+            let start = performance.now();
+            const install = spawnSync(npm[0], [...npm.slice(1), 'install', '--prefix', tool, '--no-save',
+              '--ignore-scripts', '--omit=peer', '--no-audit', '--no-fund', '--registry=https://registry.npmjs.org/',
+              'viberaven@' + version], { ...options, timeout: 60000 });
+            result.install_ms = Math.round(performance.now() - start);
+            if (install.error || install.status !== 0) return;
+            const shimDir = path.join(tool, 'node_modules/viberaven');
+            const shim = JSON.parse(fs.readFileSync(path.join(shimDir, 'package.json'), 'utf8'));
+            const cli = JSON.parse(fs.readFileSync(path.join(tool, 'node_modules/@viberaven/cli/package.json'), 'utf8'));
+            if (shim.version !== version || cli.version !== version || shim.bin?.viberaven !== 'bin/viberaven.js') return;
+            start = performance.now();
+            const check = spawnSync(process.execPath, [path.join(shimDir, shim.bin.viberaven), 'check', '--format', 'sarif',
+              env.SQL_SOURCE], { ...options, timeout: 20000 });
+            result.scan_ms = Math.round(performance.now() - start);
+            result.reason = check.error?.code === 'ETIMEDOUT' ? 'cli-timeout' : 'cli-receipt';
+            if (check.error || ![0, 1].includes(check.status)) return;
+            const receipt = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(check.stdout));
+            if (!Array.isArray(receipt?.runs) || receipt.runs.length !== 1) return;
+            const run = receipt.runs[0];
+            const gaps = run?.results;
+            if (receipt.version !== '2.1.0' ||
+                run?.tool?.driver?.name !== 'VibeRaven' || run.tool?.driver?.version !== version ||
+                !Array.isArray(gaps) || !gaps.every(gap => gap && typeof gap.ruleId === 'string' &&
+                  ['error', 'warning', 'note'].includes(gap.level)) ||
+                gaps.some(gap => gap.level === 'error') !== (check.status === 1)) return;
+            if (gaps.some(gap => /(?:^|_)incomplete(?:_|$)/.test(gap.ruleId))) {
+              result.reason = 'cli-coverage';
+              return;
+            }
+            const warnings = gaps.filter(gap => allowed.has(gap.ruleId) && gap.level !== 'note');
+            result.findings = [...new Set(warnings.map(gap => gap.ruleId))].sort();
+            result.observations = gaps.some(gap => gap.ruleId === 'rls_no_policies') ? ['rls_no_policies'] : [];
+            const refs = warnings.flatMap(gap => (gap.locations ?? []).flatMap(location => {
+              const file = location.physicalLocation?.artifactLocation?.uri;
+              const line = location.physicalLocation?.region?.startLine;
+              return typeof file === 'string' && /^[\p{L}\p{N}_./-]+\.sql$/u.test(file) && Number.isSafeInteger(line)
+                ? [file + ':' + line] : [];
+            }));
+            result.locations = [...new Set(refs)].sort().slice(0, 8);
+            result.verdict = warnings.length ? 'warn' : 'pass';
+            result.reason = warnings.length ? 'access-review' : 'no-scoped-warnings';
+          }
+          try { scan(); } catch { /* A missing or malformed receipt stays incomplete. */ }
+          fs.appendFileSync(env.GITHUB_OUTPUT, 'result=' + JSON.stringify(result) + '\n');
+          NODE
+
+  publish:
+    name: Publish advisory result
+    if: always() && needs.scan.outputs.delivery != 'duplicate'
+    needs: scan
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Publish one result for this head
+        id: comment
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DELIVERY: ${{ needs.scan.outputs.delivery }}
+          COMMENT_ID: ${{ needs.scan.outputs.comment_id }}
+          RESULT: ${{ needs.scan.outputs.result }}
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const env = process.env;
+          const reasons = {
+            'access-review': 'Review these tables before releasing. Enable RLS with the intended policies or remove unneeded Data API grants.',
+            'no-scoped-warnings': 'The scanned Supabase SQL has no warning in this access rule family.',
+            'no-relevant-paths': 'This PR has no matching migration, RLS, or payments path. The CLI was skipped.',
+            'no-supported-sql': 'A relevant path changed, and the prospective tree contains no supported Supabase SQL.',
+            'event': 'The PR event did not identify an exact Git base and head.',
+            'head-moved': 'The PR head moved before its Git objects could be fetched. The new head has its own run.',
+            'git-input': 'The exact Git inputs could not be read or merged.',
+            'sql-input': 'The SQL snapshot includes a path or file outside the staging limits.',
+            'cli-install': 'The pinned CLI could not be installed or verified.',
+            'cli-receipt': 'The CLI did not finish with a consistent check receipt.',
+            'cli-timeout': 'The CLI scan exceeded its 20 second limit.',
+            'cli-coverage': 'The CLI reported incomplete scan coverage.',
+            'runner': 'The runner could not complete the check.',
+            'comment-lookup': 'The existing PR result could not be checked. Retry this run to post the result.'
+          };
+          const ruleText = {
+            data_api_grant_without_rls: 'Data API grant with RLS off',
+            rls_disabled: 'RLS disabled on a public table',
+            rls_no_policies: 'RLS enabled with no policy. Confirm whether the table is service-only.'
+          };
+          async function main() {
+            const event = JSON.parse(fs.readFileSync(env.GITHUB_EVENT_PATH, 'utf8'));
+            const { number, pull_request } = event;
+            const { head, base } = pull_request;
+            if (!Number.isSafeInteger(number) || number < 1 ||
+                ![head.sha, base.sha].every(sha => /^[0-9a-f]{40}$/.test(sha))) {
+              fs.appendFileSync(env.GITHUB_STEP_SUMMARY, '### VibeRaven migration review · incomplete\n\n' + reasons.event + '\n');
+              return;
+            }
+            let result;
+            try { result = JSON.parse(env.RESULT); } catch { result = {}; }
+            const verdicts = ['pass', 'warn', 'skip', 'incomplete'];
+            if (env.DELIVERY !== 'new') result = { verdict: 'incomplete', reason: 'comment-lookup' };
+            else if (!verdicts.includes(result?.verdict) || !Object.hasOwn(reasons, result.reason)) {
+              result = { verdict: 'incomplete', reason: 'runner' };
+            }
+            const checked = ['pass', 'warn'].includes(result.verdict);
+            const ids = (list, allow) => Array.isArray(list) ? [...new Set(list.filter(id => allow.includes(id)))].sort() : [];
+            const timing = ms => Number.isSafeInteger(ms) && ms >= 0 ? ms : null;
+            const report = {
+              schema: 1, cli: '1.18.1', scope: 'supabase-sql-static', verdict: result.verdict, reason: result.reason,
+              pr: number, base: base.sha, head: head.sha,
+              findings: checked ? ids(result.findings, ['data_api_grant_without_rls', 'rls_disabled']) : [],
+              observations: checked ? ids(result.observations, ['rls_no_policies']) : [],
+              install_ms: timing(result.install_ms), scan_ms: timing(result.scan_ms)
+            };
+            const locations = checked && Array.isArray(result.locations)
+              ? result.locations.filter(value => typeof value === 'string' && value.length <= 240 &&
+                  /^[\p{L}\p{N}_./-]+\.sql:\d+$/u.test(value)).slice(0, 8) : [];
+            const tick = String.fromCharCode(96);
+            const inline = value => tick + value + tick;
+            const details = [...report.findings, ...report.observations].map(id => '- ' + ruleText[id] + ' (' + inline(id) + ')');
+            if (locations.length) details.push('- SQL locations: ' + locations.map(inline).join(', '));
+            const time = value => value === null ? '—' : value + ' ms';
+            const fence = tick.repeat(3);
+            const body = [
+              '<!-- viberaven-migrations:v1:' + head.sha + ' -->',
+              '<!-- verdict:' + report.verdict + ' -->',
+              '### VibeRaven migration review · ' + report.verdict.toUpperCase(),
+              '', reasons[report.reason], '', ...details, '',
+              'Advisory · CLI ' + report.cli + ' · head ' + inline(head.sha.slice(0, 12)) +
+                ' · scan ' + time(report.scan_ms) + ' · npm install ' + time(report.install_ms),
+              '', '<details><summary>Machine-readable result</summary>', '',
+              fence + 'json', JSON.stringify(report, null, 2), fence, '', '</details>', ''
+            ].join('\n');
+            async function publish() {
+              if (env.DELIVERY !== 'new') return fs.appendFileSync(env.GITHUB_STEP_SUMMARY, body);
+              const root = env.GITHUB_API_URL + '/repos/' + env.GITHUB_REPOSITORY + '/issues/';
+              const update = /^[1-9]\d*$/.test(env.COMMENT_ID);
+              const endpoint = update ? root + 'comments/' + env.COMMENT_ID : root + number + '/comments';
+              try {
+                const response = await fetch(endpoint, {
+                  method: update ? 'PATCH' : 'POST',
+                  headers: { Authorization: 'Bearer ' + env.GH_TOKEN, Accept: 'application/vnd.github+json',
+                    'Content-Type': 'application/json' },
+                  body: JSON.stringify({ body }), signal: AbortSignal.timeout(10000)
+                });
+                if (!response.ok) throw Error('comment rejected');
+              } catch {
+                fs.appendFileSync(env.GITHUB_STEP_SUMMARY, body + '\nPR comment delivery could not be confirmed.\n');
+              }
+            }
+            await publish();
+          }
+          main().catch(() => {
+            fs.appendFileSync(env.GITHUB_STEP_SUMMARY, '### VibeRaven migration review · incomplete\n\n' + reasons.runner + '\n');
+          });
+          NODE

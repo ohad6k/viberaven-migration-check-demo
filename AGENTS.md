@@ -1,0 +1,1 @@
+- For PRs that touch migrations, RLS, or payments, read the VibeRaven migration review for the current head SHA. Review warnings before release and retry incomplete results in Actions.
